@@ -1,143 +1,130 @@
 #
-# This workflow calls the main distribution pipeline from DuckDB to build, test and (optionally) release the extension
+# Trame's fork: builds the DuckLake extension of this branch once per key and publishes it as a GitHub release.
+#
+# The key is the DuckDB version of the duckdb submodule plus the last commit that changed what goes into the binary
+# (KEY_PATHS below). The release tag is named from it, ducklake-<duckdb version>-<short sha>. A run whose tag already
+# exists stops after the key job, so a push that changes only tests, docs or workflows builds nothing. To rebuild the
+# same key (a toolchain pin changed, say), delete the release and its tag, then run the workflow by hand.
 #
 name: Main Extension Distribution Pipeline
 on:
   push:
-  pull_request:
-    types: [opened, synchronize, reopened, ready_for_review]
+    branches: [trame/v2.0]
   workflow_dispatch:
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}-${{ github.head_ref || '' }}-${{ github.base_ref || '' }}-${{ github.ref != 'refs/heads/main' || github.sha }}
+  group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
 
 permissions:
-  actions: read
   contents: read
   packages: read
 
+env:
+  KEY_PATHS: src CMakeLists.txt extension_config.cmake vcpkg.json Makefile duckdb extension-ci-tools
+  PLATFORMS: linux_amd64 linux_arm64 osx_arm64
+
 jobs:
-  prepare:
-    name: Prepare
-    if: github.event_name != 'pull_request' || github.event.pull_request.draft == false
-    runs-on: ${{ github.repository_owner == 'duckdb' && 'namespace-profile-linux-slim' || 'ubuntu-slim' }}
+  key:
+    name: Key
+    runs-on: ubuntu-latest
     outputs:
-      runners: ${{ steps.runners.outputs.runners }}
+      tag: ${{ steps.key.outputs.tag }}
+      duckdb_version: ${{ steps.key.outputs.duckdb_version }}
+      duckdb_commit: ${{ steps.key.outputs.duckdb_commit }}
+      input_commit: ${{ steps.key.outputs.input_commit }}
+      built: ${{ steps.key.outputs.built }}
     steps:
-      - name: Detect runners
-        id: runners
-        uses: duckdb/duckdb-ci/detect-runners@main
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Compute the key and look for its release
+        id: key
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          duckdb_commit=$(git rev-parse HEAD:duckdb)
+          duckdb_version=$(git ls-remote --tags https://github.com/duckdb/duckdb.git 'refs/tags/v*' \
+            | awk -v c="$duckdb_commit" '$1 == c && $2 !~ /\^\{\}$/ {sub("refs/tags/", "", $2); print $2; exit}')
+          if [ -z "$duckdb_version" ]; then
+            echo "the duckdb submodule ($duckdb_commit) is not a tagged DuckDB release" >&2
+            exit 1
+          fi
+          input_commit=$(git log -1 --format=%H -- $KEY_PATHS)
+          tag="ducklake-${duckdb_version}-${input_commit:0:8}"
+          built=false
+          if gh release view "$tag" --repo "$GITHUB_REPOSITORY" > /dev/null 2>&1; then
+            built=true
+            echo "::notice::release $tag exists, nothing to build"
+          fi
+          {
+            echo "tag=$tag"
+            echo "duckdb_version=$duckdb_version"
+            echo "duckdb_commit=$duckdb_commit"
+            echo "input_commit=$input_commit"
+            echo "built=$built"
+          } >> "$GITHUB_OUTPUT"
 
   build:
     name: Build extension
-    if: github.event_name != 'pull_request' || github.event.pull_request.draft == false
-    needs: prepare
-    uses: duckdb/extension-ci-tools/.github/workflows/build.yml@main
+    needs: key
+    if: needs.key.outputs.built != 'true'
+    uses: duckdb/extension-ci-tools/.github/workflows/build.yml@4c3c4463a86d93024997b0c6d6af2162bf3a191b
     with:
+      ci_tools_version: 4c3c4463a86d93024997b0c6d6af2162bf3a191b
       groups: |
         main:
           config: extension_config.cmake
           toolchain: main
-      runners: ${{ needs.prepare.outputs.runners }}
-      opt_in_archs: 'linux_arm64_musl;linux_amd64_musl'
+      reduced_ci_mode: disabled
+      exclude_archs: 'linux_amd64_musl;linux_arm64_musl;osx_amd64;windows_amd64;windows_arm64;windows_amd64_mingw;wasm_mvp;wasm_eh;wasm_threads'
 
-  # Regression test, see https://github.com/duckdb/ducklake/pull/1256 for more details.
-  gcc12-compatibility-build:
-    if: github.event_name != 'pull_request' || github.event.pull_request.draft == false
-    name: Build with GCC 12
-    runs-on: ubuntu-22.04
-    env:
-      VCPKG_TARGET_TRIPLET: x64-linux
-      GEN: Ninja
-      VCPKG_TOOLCHAIN_PATH: ${{ github.workspace }}/vcpkg/scripts/buildsystems/vcpkg.cmake
-      CC: gcc-12
-      CXX: g++-12
-      CMAKE_BUILD_PARALLEL_LEVEL: 2
+  release:
+    name: Publish the release
+    needs: [key, build]
+    if: needs.key.outputs.built != 'true'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
     steps:
-      - name: Install required ubuntu packages
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+      - name: Collect one ducklake extension per platform
+        env:
+          DUCKDB_VERSION: ${{ needs.key.outputs.duckdb_version }}
         run: |
-          sudo apt-get update -y -qq
-          sudo apt-get install -y -qq build-essential gcc-12 g++-12 cmake ninja-build ccache python3 mold
-
-      - uses: actions/checkout@v4
-        with:
-          fetch-depth: 0
-          submodules: 'true'
-
-      - name: Checkout DuckDB to version
+          set -euo pipefail
+          mkdir out
+          for platform in $PLATFORMS; do
+            found=$(find dist -path "*/${DUCKDB_VERSION}/${platform}/ducklake.duckdb_extension" -type f)
+            if [ "$(echo "$found" | grep -c .)" != 1 ]; then
+              echo "expected one ducklake.duckdb_extension for $platform, found: $found" >&2
+              exit 1
+            fi
+            cp "$found" "out/ducklake-${platform}.duckdb_extension"
+          done
+          cd out
+          sha256sum ducklake-*.duckdb_extension > SHA256SUMS
+          cat SHA256SUMS
+      - name: Create the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.key.outputs.tag }}
+          DUCKDB_VERSION: ${{ needs.key.outputs.duckdb_version }}
+          DUCKDB_COMMIT: ${{ needs.key.outputs.duckdb_commit }}
+          INPUT_COMMIT: ${{ needs.key.outputs.input_commit }}
         run: |
-          cd duckdb
-          git checkout $(cat ../.github/duckdb-version)
+          set -euo pipefail
+          cat > notes.md <<EOF
+          DuckLake extension for DuckDB ${DUCKDB_VERSION} (duckdb commit ${DUCKDB_COMMIT}), built from branch
+          ${GITHUB_REF_NAME} at ${GITHUB_SHA}. Key: DuckDB ${DUCKDB_VERSION} + last build input commit ${INPUT_COMMIT}.
 
-      - name: Setup Ccache
-        uses: hendrikmuhs/ccache-action@main
-        with:
-          key: gcc12-compatibility-build
-          save: ${{ github.ref == 'refs/heads/main' || github.repository != 'duckdb/ducklake' }}
+          Platforms: ${PLATFORMS}. The files are unsigned: the loading DuckDB needs allow_unsigned_extensions, and
+          each file is saved as ducklake.duckdb_extension before LOAD. Check each file against SHA256SUMS.
 
-      - name: Setup vcpkg
-        uses: lukka/run-vcpkg@v11.1
-        with:
-          vcpkgGitCommitId: a42af01b72c28a8e1d7b48107b33e4f286a55ef6
-
-      - name: Build extension
-        run: |
-          make release
-
-  deploy:
-    name: Deploy extension
-    if: (github.event_name != 'pull_request' || github.event.pull_request.draft == false) && (github.ref != 'refs/heads/main')
-    needs: [build, gcc12-compatibility-build]
-    uses: duckdb/extension-ci-tools/.github/workflows/deploy.yml@main
-    secrets: inherit
-    with:
-      duckdb_version: ${{ needs.build.outputs.duckdb_version }}
-      duckdb_commit: ${{ needs.build.outputs.duckdb_commit }}
-      deploy_extensions: ducklake
-      deploy_latest: ${{ startsWith(github.ref, 'refs/heads/v') }}
-      deploy_versioned: ${{ startsWith(github.ref, 'refs/heads/v') }}
-
-  relassert:
-    if: github.event_name != 'pull_request' || github.event.pull_request.draft == false
-    name: Build relassert
-    runs-on: ${{ github.repository_owner == 'duckdb' && 'namespace-profile-linux-x64' || 'ubuntu-latest' }}
-    env:
-      GEN: ninja
-      CC: clang-20
-      CXX: clang++-20
-      # Enable -DDEBUG slow verifiers (expression verifier, operator
-      # round-trips, etc.) without changing the optimization level.
-      FORCE_DEBUG: 1
-      FORCE_ASSERT: 1
-      ASAN_OPTIONS: "detect_leaks=1:halt_on_error=1:abort_on_error=0"
-      UBSAN_OPTIONS: "halt_on_error=1:print_stacktrace=1"
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          fetch-depth: 0
-          submodules: 'true'
-      - name: Install tools
-        run: python3 duckdb/scripts/ci/retry.py -- make -C duckdb toolsci
-      - name: Fix ASan runtime
-        # libclang_rt.asan_static.a is missing in ubuntu 24.04 — workaround
-        # mirrored from upstream Main.yml.
-        run: |
-          asan_static_dir="/usr/lib/llvm-20/lib/clang/20/lib/x86_64-pc-linux-gnu"
-          asan_static_target="/usr/lib/llvm-20/lib/clang/20/lib/linux/libclang_rt.asan_static-x86_64.a"
-          if [[ ! -e "${asan_static_dir}/libclang_rt.asan_static.a" && -e "${asan_static_target}" ]]; then
-            sudo mkdir -p "${asan_static_dir}"
-            sudo ln -sf "${asan_static_target}" "${asan_static_dir}/libclang_rt.asan_static.a"
-          fi
-      - name: Setup Ccache
-        uses: hendrikmuhs/ccache-action@main
-        with:
-          max-size: 5GB
-          evict-old-files: job
-      - name: Build (relassert → ASan + UBSan + LSan)
-        uses: duckdb/duckdb-ci/build-duckdb@main
-        with:
-          build-type: relassert
-          build: python3 duckdb/scripts/ci/retry.py -- make relassert
-          test: make unittest_relassert
-          vcpkg-commit: cd61e1e26a038e82d6550a3ebbe0fbbfe7da78e3 # Release 2026.06.24
+          Run: ${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}
+          EOF
+          gh release create "$TAG" out/* --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" \
+            --title "$TAG" --notes-file notes.md --latest=false
