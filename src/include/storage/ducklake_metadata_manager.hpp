@@ -336,8 +336,12 @@ public:
 	//! Both used by the regular metadata-manager methods and by server-side commit, which runs the
 	//! SQL on a fresh Connection without going through the metadata-manager wrapper.
 	static string LatestSnapshotQuery();
-	//! With table ids only those tables' stats are read
-	static string GlobalTableStatsQuery(bool include_exactness, const vector<TableIndex> &table_ids = {});
+	//! The stats of the tables with these ids, of which there is at least one
+	static string GlobalTableStatsQuery(bool include_exactness, const vector<TableIndex> &table_ids);
+	//! The stats of the tables {SNAPSHOT_ID} holds
+	static string SnapshotTableStatsQuery(bool include_exactness);
+	//! Whether a stats query names these tables in few enough literals to cost less than the subquery of the snapshot
+	static bool FewTableIdLiterals(const vector<TableIndex> &table_ids);
 	//! Pure parsers for the results of the above queries.
 	static unique_ptr<DuckLakeSnapshot> ParseSnapshot(QueryResult &result,
 	                                                  optional_ptr<string> catalog_version = nullptr);
